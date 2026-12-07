@@ -157,13 +157,20 @@ async def receive(request: Request):
 
         chatwoot_url = f"{settings.chatwoot_base_url}/webhooks/whatsapp/+{target_phone}"
 
-        async with httpx.AsyncClient(timeout=10) as client:
-            r = await client.post(chatwoot_url, json=payload)
-            print(f"[webhook] phone_number_id={phone_number_id} -> chatwoot {r.status_code}")
-
+        # Zender: el referral se reenvia aunque Chatwoot falle (el portal ignora repetidos).
         await _forward_referrals(payload)
 
+        async with httpx.AsyncClient(timeout=10) as client:
+            r = await client.post(chatwoot_url, json=payload)
+        print(f"[webhook] phone_number_id={phone_number_id} -> chatwoot {r.status_code}")
+        if r.status_code >= 500:
+            # Meta reintenta hasta por 7 dias; Chatwoot descarta repetidos por id del mensaje.
+            return PlainTextResponse("chatwoot no disponible", status_code=503)
+
     except Exception as e:
+        # Ante cualquier error (Chatwoot caido, timeout, bug) se le pide a Meta que reintente
+        # en vez de perder el mensaje del paciente.
         print(f"[webhook] error: {type(e).__name__}\n{traceback.format_exc(limit=3)}")
+        return PlainTextResponse("error", status_code=503)
 
     return {"status": "ok"}

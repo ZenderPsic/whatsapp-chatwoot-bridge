@@ -4,12 +4,14 @@ from contextlib import redirect_stdout
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 got = []
+chatwoot_status = [200]
 
 
 class Fake(BaseHTTPRequestHandler):
     def do_POST(self):
         got.append((self.path, self.headers.get("Authorization"), json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
-        self.send_response(200); self.end_headers(); self.wfile.write(b"{}")
+        self.send_response(chatwoot_status[0] if self.path.startswith("/webhooks/") else 200)
+        self.end_headers(); self.wfile.write(b"{}")
 
     def log_message(self, *a):
         pass
@@ -49,8 +51,9 @@ def post(sig):
 # firma valida: llega a Chatwoot y al portal, y el registro no trae telefono ni texto
 settings.meta_signature_enforce = True
 r, log = post(good)
-assert r.status_code == 200 and [g[0] for g in got] == ["/webhooks/whatsapp/+573002526217", "/referral"], got
-assert got[1][1] == "Bearer " + "s" * 32 and got[1][2]["referral"]["ctwa_clid"] == "ARAk", got[1]
+assert r.status_code == 200 and sorted(g[0] for g in got) == ["/referral", "/webhooks/whatsapp/+573002526217"], got
+ref = next(g for g in got if g[0] == "/referral")
+assert ref[1] == "Bearer " + "s" * 32 and ref[2]["referral"]["ctwa_clid"] == "ARAk", ref
 assert PHONE not in log and TEXT not in log, log
 assert "firma de Meta invalida" not in log
 
@@ -62,6 +65,19 @@ assert r.status_code == 403 and got == [], (r.status_code, got)
 settings.meta_signature_enforce = False
 r, log = post("")
 assert r.status_code == 200 and len(got) == 2 and "firma de Meta invalida" in log, (got, log)
+
+# Chatwoot con error 5xx: se le pide a Meta reintentar (503) y el referral igual se reenvia
+settings.meta_signature_enforce = True
+chatwoot_status[0] = 502
+r, log = post(good)
+assert r.status_code == 503 and "/referral" in [g[0] for g in got], (r.status_code, got)
+chatwoot_status[0] = 200
+
+# Chatwoot caido (no responde): tambien 503, el mensaje no se pierde
+settings.chatwoot_base_url = "http://127.0.0.1:1"
+r, log = post(good)
+assert r.status_code == 503 and PHONE not in log and TEXT not in log, (r.status_code, log)
+settings.chatwoot_base_url = BASE
 
 # la ruta que mandaba WhatsApp desde Chatwoot ya no existe
 assert client.post("/chatwoot-events", json={}).status_code == 404
