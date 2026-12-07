@@ -6,13 +6,12 @@ from pydantic_settings import BaseSettings
 
 class Settings(BaseSettings):
     meta_verify_token: str
-    meta_access_token: str
-    meta_api_version: str = "v21.0"
+    # Zender: secreto de la app de Meta que entrega el webhook. Con el se revisa
+    # X-Hub-Signature-256. Si META_SIGNATURE_ENFORCE no es true, solo se registra el resultado.
+    meta_app_secret: str = ""
+    meta_signature_enforce: bool = False
 
     chatwoot_base_url: str
-    chatwoot_api_token: str
-    chatwoot_account_id: int
-    chatwoot_webhook_secret: str = ""
 
     # JSON routing table — one entry per WhatsApp number.
     # phone_number_id : Meta Phone Number ID (metadata.phone_number_id in webhook payload)

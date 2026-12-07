@@ -1,4 +1,6 @@
 import copy
+import hashlib
+import hmac
 import json as _json
 import re
 import traceback
@@ -48,9 +50,14 @@ async def _forward_referrals(payload: dict) -> None:
                             json=body,
                             headers={"Authorization": f"Bearer {REFERRAL_SECRET}"},
                         )
-                        print(f"[referral] {message.get('id', '')} -> {r.status_code}")
+                        print(f"[referral] -> {r.status_code}")
                 except Exception as e:
                     print(f"[referral] error: {e}")
+
+def _signature_ok(raw: bytes, header: str) -> bool:
+    expected = "sha256=" + hmac.new(settings.meta_app_secret.encode(), raw, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected, header or "")
+
 
 _BSUID_RE = re.compile(r"^[A-Z]{2}\.[A-Za-z0-9+/=_-]{10,}$")
 
@@ -84,7 +91,15 @@ async def verify(request: Request):
 @router.post("/webhook")
 async def receive(request: Request):
     try:
-        body = await request.json()
+        raw = await request.body()
+        if settings.meta_app_secret:
+            ok = _signature_ok(raw, request.headers.get("X-Hub-Signature-256", ""))
+            if not ok:
+                print("[webhook] firma de Meta invalida")
+                if settings.meta_signature_enforce:
+                    return PlainTextResponse("forbidden", status_code=403)
+
+        body = _json.loads(raw)
 
         if body.get("object") != "whatsapp_business_account":
             return {"status": "ignored"}
@@ -129,29 +144,26 @@ async def receive(request: Request):
                     if _is_bsuid(wa_id):
                         normalized = _normalize(from_number)
                         contacts[0]["wa_id"] = normalized
-                        print(f"[webhook] BSUID {wa_id} → {normalized}")
+                        print("[webhook] BSUID reemplazado por telefono")
                     else:
                         normalized = _normalize(wa_id or from_number)
                         if normalized != wa_id:
                             contacts[0]["wa_id"] = normalized
-                            print(f"[webhook] normalized {wa_id} → {normalized}")
+                            print("[webhook] telefono normalizado")
 
                 meta = value.get("metadata", {})
                 if meta:
                     meta["display_phone_number"] = target_phone
 
         chatwoot_url = f"{settings.chatwoot_base_url}/webhooks/whatsapp/+{target_phone}"
-        print(f"[webhook] phone_number_id={phone_number_id} → inbox phone={target_phone}")
-        print(f"[webhook] forwarding to {chatwoot_url}")
-        print(f"[webhook] payload: {_json.dumps(payload)[:600]}")
 
         async with httpx.AsyncClient(timeout=10) as client:
             r = await client.post(chatwoot_url, json=payload)
-            print(f"[webhook] chatwoot response: {r.status_code} {r.text[:300]}")
+            print(f"[webhook] phone_number_id={phone_number_id} -> chatwoot {r.status_code}")
 
         await _forward_referrals(payload)
 
     except Exception as e:
-        print(f"[webhook] error: {e}\n{traceback.format_exc()}")
+        print(f"[webhook] error: {type(e).__name__}\n{traceback.format_exc(limit=3)}")
 
     return {"status": "ok"}
