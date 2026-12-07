@@ -3,6 +3,8 @@ import json as _json
 import re
 import traceback
 
+import os
+
 import httpx
 from fastapi import APIRouter, Request
 from fastapi.responses import PlainTextResponse
@@ -10,6 +12,45 @@ from fastapi.responses import PlainTextResponse
 from app.config import settings
 
 router = APIRouter()
+
+# Zender: los mensajes que llegan desde un anuncio de Meta (Click-to-WhatsApp) traen
+# `referral` con el id del anuncio y el ctwa_clid. Se reenvian al portal para atribuir
+# la cita y avisarle a Meta. Sin estas dos variables no se hace nada.
+REFERRAL_URL = os.getenv("ZENDER_REFERRAL_URL", "")
+REFERRAL_SECRET = os.getenv("ZENDER_REFERRAL_SECRET", "")
+
+
+async def _forward_referrals(payload: dict) -> None:
+    if not REFERRAL_URL or not REFERRAL_SECRET:
+        return
+    for entry in payload.get("entry", []):
+        for change in entry.get("changes", []):
+            value = change.get("value", {})
+            contacts = value.get("contacts", [])
+            for message in value.get("messages", []):
+                referral = message.get("referral")
+                if not referral:
+                    continue
+                phone = (contacts[0].get("wa_id") if contacts else "") or message.get("from", "")
+                body = {
+                    "wa_message_id": message.get("id", ""),
+                    "phone": phone,
+                    "referral": {
+                        k: referral.get(k)
+                        for k in ("ctwa_clid", "source_id", "source_type", "source_url", "headline")
+                        if referral.get(k)
+                    },
+                }
+                try:
+                    async with httpx.AsyncClient(timeout=5) as client:
+                        r = await client.post(
+                            REFERRAL_URL,
+                            json=body,
+                            headers={"Authorization": f"Bearer {REFERRAL_SECRET}"},
+                        )
+                        print(f"[referral] {message.get('id', '')} -> {r.status_code}")
+                except Exception as e:
+                    print(f"[referral] error: {e}")
 
 _BSUID_RE = re.compile(r"^[A-Z]{2}\.[A-Za-z0-9+/=_-]{10,}$")
 
@@ -107,6 +148,8 @@ async def receive(request: Request):
         async with httpx.AsyncClient(timeout=10) as client:
             r = await client.post(chatwoot_url, json=payload)
             print(f"[webhook] chatwoot response: {r.status_code} {r.text[:300]}")
+
+        await _forward_referrals(payload)
 
     except Exception as e:
         print(f"[webhook] error: {e}\n{traceback.format_exc()}")
