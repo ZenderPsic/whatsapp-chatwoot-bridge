@@ -5,12 +5,13 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 got = []
 chatwoot_status = [200]
+alert_status = [200]
 
 
 class Fake(BaseHTTPRequestHandler):
     def do_POST(self):
         got.append((self.path, self.headers.get("Authorization"), json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
-        self.send_response(chatwoot_status[0] if self.path.startswith("/webhooks/") else 200)
+        self.send_response(chatwoot_status[0] if self.path.startswith("/webhooks/") else alert_status[0] if self.path == "/alert" else 200)
         self.end_headers(); self.wfile.write(b"{}")
 
     def log_message(self, *a):
@@ -24,7 +25,7 @@ SECRET = "app-secret"
 os.environ.update(
     META_VERIFY_TOKEN="v", CHATWOOT_BASE_URL=BASE, CHATWOOT_ACCOUNT_ID="1", META_APP_SECRET=SECRET,
     PHONE_ROUTING='[{"phone_number_id":"472791571147279","chatwoot_phone":"573002526217","inbox_id":3}]',
-    ZENDER_REFERRAL_URL=BASE + "/referral", ZENDER_REFERRAL_SECRET="s" * 32,
+    ZENDER_REFERRAL_URL=BASE + "/referral", ZENDER_REFERRAL_SECRET="s" * 32, ZENDER_ALERT_URL=BASE + "/alert",
 )
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from fastapi.testclient import TestClient  # noqa: E402
@@ -78,6 +79,24 @@ settings.chatwoot_base_url = "http://127.0.0.1:1"
 r, log = post(good)
 assert r.status_code == 503 and PHONE not in log and TEXT not in log, (r.status_code, log)
 settings.chatwoot_base_url = BASE
+
+# aviso de plantilla pausada: va al portal con el secreto, nunca a Chatwoot
+alert_raw = json.dumps({"object": "whatsapp_business_account", "entry": [{"changes": [{"field": "message_template_status_update",
+    "value": {"event": "PAUSED", "message_template_name": "recordatorio_24h_zender", "reason": "LOW_QUALITY"}}]}]}).encode()
+def post_alert():
+    got.clear()
+    sig = "sha256=" + hmac.new(SECRET.encode(), alert_raw, hashlib.sha256).hexdigest()
+    with redirect_stdout(io.StringIO()):
+        return client.post("/webhook", content=alert_raw, headers={"X-Hub-Signature-256": sig, "Content-Type": "application/json"})
+r = post_alert()
+assert r.status_code == 200 and [g[0] for g in got] == ["/alert"], (r.status_code, got)
+assert got[0][1] == "Bearer " + "s" * 32 and got[0][2]["alerts"][0]["value"]["event"] == "PAUSED", got
+
+# portal con error 5xx: 503 para que Meta reintente el aviso
+alert_status[0] = 500
+r = post_alert()
+assert r.status_code == 503 and [g[0] for g in got] == ["/alert"], (r.status_code, got)
+alert_status[0] = 200
 
 # la ruta que mandaba WhatsApp desde Chatwoot ya no existe
 assert client.post("/chatwoot-events", json={}).status_code == 404

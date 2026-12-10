@@ -54,6 +54,31 @@ async def _forward_referrals(payload: dict) -> None:
                 except Exception as e:
                     print(f"[referral] error: {e}")
 
+# Zender: avisos de Meta sobre plantillas y calidad del numero. No son mensajes: van al
+# portal (campanita del equipo), nunca a Chatwoot. Sin ZENDER_ALERT_URL se descartan.
+ALERT_URL = os.getenv("ZENDER_ALERT_URL", "")
+ALERT_FIELDS = {"message_template_status_update", "message_template_quality_update", "phone_number_quality_update"}
+
+
+async def _forward_alerts(alerts: list) -> bool:
+    """True si el portal los recibio (o no hay a donde mandarlos); False para que Meta reintente."""
+    if not ALERT_URL or not REFERRAL_SECRET:
+        print(f"[alert] {len(alerts)} descartados: falta ZENDER_ALERT_URL")
+        return True
+    try:
+        async with httpx.AsyncClient(timeout=5) as client:
+            r = await client.post(
+                ALERT_URL,
+                json={"alerts": alerts},
+                headers={"Authorization": f"Bearer {REFERRAL_SECRET}"},
+            )
+        print(f"[alert] -> {r.status_code}")
+        return r.status_code < 500
+    except Exception as e:
+        print(f"[alert] error: {e}")
+        return False
+
+
 def _signature_ok(raw: bytes, header: str) -> bool:
     expected = "sha256=" + hmac.new(settings.meta_app_secret.encode(), raw, hashlib.sha256).hexdigest()
     return hmac.compare_digest(expected, header or "")
@@ -103,6 +128,20 @@ async def receive(request: Request):
 
         if body.get("object") != "whatsapp_business_account":
             return {"status": "ignored"}
+
+        alerts = [
+            {"field": c.get("field"), "value": c.get("value", {})}
+            for e in body.get("entry", [])
+            for c in e.get("changes", [])
+            if c.get("field") in ALERT_FIELDS
+        ]
+        if alerts:
+            if not await _forward_alerts(alerts):
+                return PlainTextResponse("portal no disponible", status_code=503)
+            for e in body.get("entry", []):
+                e["changes"] = [c for c in e.get("changes", []) if c.get("field") not in ALERT_FIELDS]
+            if not any(e.get("changes") for e in body.get("entry", [])):
+                return {"status": "ok"}
 
         payload = copy.deepcopy(body)
 
